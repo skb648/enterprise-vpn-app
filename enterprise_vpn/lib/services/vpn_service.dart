@@ -105,6 +105,8 @@ class VpnService {
   // ============================================
 
   Future<dynamic> _handleMethodCall(MethodCall call) async {
+    debugPrint('📱 Native method call: ${call.method}');
+    
     switch (call.method) {
       case 'onStatusChanged':
         _handleStatusUpdate(call.arguments);
@@ -115,11 +117,71 @@ class VpnService {
       case 'onVpnEvent':
         _handleConnectionEvent(call.arguments);
         break;
+      case 'vpnStateChanged':
+        // Handle direct state change from native
+        _handleVpnStateChanged(call.arguments);
+        break;
       case 'onError':
         _handleError(call.arguments?.toString() ?? 'Unknown error');
         break;
       default:
         debugPrint('Unknown method call: ${call.method}');
+    }
+  }
+  
+  /// Handle direct VPN state change from native code
+  void _handleVpnStateChanged(dynamic data) {
+    try {
+      debugPrint('🔄 vpnStateChanged received: $data');
+      
+      if (data is String) {
+        // Simple string state like "CONNECTED"
+        final state = _parseConnectionState(data);
+        _status = _status.copyWith(state: state);
+        _statusStreamController.add(_status);
+        
+        // Also emit an event for the cubit
+        if (data.toUpperCase() == 'CONNECTED') {
+          _eventsStreamController.add(VpnEvent(
+            type: VpnEventType.connected,
+            message: 'VPN Connected',
+            timestamp: DateTime.now(),
+          ));
+        }
+      } else if (data is Map) {
+        // Map with state and additional info
+        final Map<String, dynamic> stateData = Map<String, dynamic>.from(data);
+        final stateString = stateData['state'] as String? ?? 'disconnected';
+        final state = _parseConnectionState(stateString);
+        
+        _status = _status.copyWith(
+          state: state,
+          serverIp: stateData['serverIp'] as String?,
+          serverPort: stateData['serverPort'] as int?,
+          errorMessage: stateString.toLowerCase() == 'error' 
+              ? stateData['message'] as String? 
+              : null,
+        );
+        _statusStreamController.add(_status);
+        
+        // Also emit an event for the cubit
+        if (stateString.toUpperCase() == 'CONNECTED') {
+          _eventsStreamController.add(VpnEvent(
+            type: VpnEventType.connected,
+            message: 'VPN Connected',
+            timestamp: DateTime.now(),
+          ));
+        } else if (stateString.toUpperCase() == 'ERROR') {
+          _eventsStreamController.add(VpnEvent(
+            type: VpnEventType.error,
+            message: stateData['message'] as String? ?? 'Unknown error',
+            timestamp: DateTime.now(),
+            data: stateData,
+          ));
+        }
+      }
+    } catch (e) {
+      debugPrint('Error handling vpnStateChanged: $e');
     }
   }
 

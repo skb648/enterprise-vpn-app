@@ -119,6 +119,27 @@ class VpnCubit extends Cubit<VpnState> {
     debugPrint('VPN Event: ${event.type} - ${event.message}');
 
     switch (event.type) {
+      case VpnEventType.connected:
+        // Handle CONNECTED event - ensure UI updates to connected state
+        debugPrint('✅ CONNECTED event received - updating UI state');
+        final currentState = state;
+        if (currentState is VpnReady) {
+          emit(currentState.copyWith(
+            status: currentState.status.copyWith(
+              state: VpnConnectionState.connected,
+              errorMessage: null, // Clear any previous error
+            ),
+          ));
+        } else {
+          // If not in VpnReady, emit a new VpnReady with connected state
+          emit(VpnReady(
+            status: VpnStatus(
+              state: VpnConnectionState.connected,
+              connectedAt: DateTime.now(),
+            ),
+          ));
+        }
+        break;
       case VpnEventType.error:
         // Extract error code from event data if available
         String? errorCode;
@@ -141,6 +162,21 @@ class VpnCubit extends Cubit<VpnState> {
             code: errorCode,
           ));
         }
+        break;
+      case VpnEventType.connecting:
+        debugPrint('VPN connecting event received');
+        final currentState = state;
+        if (currentState is VpnReady) {
+          emit(currentState.copyWith(
+            status: currentState.status.copyWith(
+              state: VpnConnectionState.connecting,
+            ),
+          ));
+        }
+        break;
+      case VpnEventType.disconnected:
+        debugPrint('VPN disconnected event received');
+        emit(VpnReady(status: VpnStatus.initial()));
         break;
       case VpnEventType.permissionRequired:
         debugPrint('VPN permission required');

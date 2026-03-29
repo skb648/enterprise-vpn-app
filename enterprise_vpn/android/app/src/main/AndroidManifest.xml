@@ -1,31 +1,50 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    
-    <!-- VPN Service Permission -->
+
+    <!-- =====================================================
+         VPN SERVICE PERMISSION
+         ===================================================== -->
     <uses-permission android:name="android.permission.BIND_VPN_SERVICE" />
-    
-    <!-- Network Permissions -->
+
+    <!-- =====================================================
+         NETWORK PERMISSIONS
+         ===================================================== -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    
-    <!-- Foreground Service Permission (Android 9+) -->
+
+    <!-- =====================================================
+         FOREGROUND SERVICE PERMISSIONS (Android 9+)
+         Required to keep VPN running in background
+         ===================================================== -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    
-    <!-- Android 14+ Foreground Service Types - CRITICAL for VPN apps -->
-    <!-- FOREGROUND_SERVICE_CONNECTED_DEVICE is required for VPN services on Android 14+ -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-    <!-- Alternative: FOREGROUND_SERVICE_SPECIAL_USE for Android 14+ -->
+
+    <!-- Android 14+ Foreground Service Types -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    
-    <!-- Boot Completed Permission for Auto-start -->
+
+    <!-- =====================================================
+         BOOT COMPLETED PERMISSION
+         For auto-start on device boot
+         ===================================================== -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    
-    <!-- Wake Lock for keeping connection alive -->
+
+    <!-- =====================================================
+         WAKE LOCK PERMISSION
+         For keeping connection alive during sleep
+         ===================================================== -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    
-    <!-- Android 12+ Exact Alarm Permission (for scheduled reconnections) -->
+
+    <!-- =====================================================
+         EXACT ALARM PERMISSION (Android 12+)
+         For scheduled reconnections
+         ===================================================== -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+
+    <!-- =====================================================
+         POST NOTIFICATIONS PERMISSION (Android 13+)
+         For showing VPN notification
+         ===================================================== -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:label="Enterprise VPN"
@@ -33,8 +52,12 @@
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="true"
         android:supportsRtl="true"
-        android:usesCleartextTraffic="true">
-        
+        android:usesCleartextTraffic="true"
+        android:networkSecurityConfig="@xml/network_security_config">
+
+        <!-- =====================================================
+             MAIN ACTIVITY
+             ===================================================== -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -44,33 +67,43 @@
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
             android:windowSoftInputMode="adjustResize">
-            
+
             <meta-data
                 android:name="io.flutter.embedding.android.NormalTheme"
                 android:resource="@style/NormalTheme" />
-            
+
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
-        
-        <!-- VPN Service - Android 14+ compatible with foregroundServiceType -->
+
+        <!-- =====================================================
+             VPN SERVICE
+             Android 14+ compatible with specialUse foreground type
+             ===================================================== -->
         <service
             android:name=".service.EnterpriseVpnService"
             android:enabled="true"
             android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE"
-            android:foregroundServiceType="connectedDevice|specialUse">
+            android:foregroundServiceType="specialUse">
+
+            <!-- Intent filter for VPN service binding -->
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
+
+            <!-- Required for specialUse on Android 14+ -->
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="vpn" />
         </service>
-        
-        <!-- Boot Completed Receiver for auto-start -->
+
+        <!-- =====================================================
+             BOOT COMPLETED RECEIVER
+             For auto-start on device boot
+             ===================================================== -->
         <receiver
             android:name=".receiver.BootCompletedReceiver"
             android:enabled="true"
@@ -78,16 +111,21 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
-        
-        <!-- Flutter Embedding -->
+
+        <!-- =====================================================
+             FLUTTER EMBEDDING
+             ===================================================== -->
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
     </application>
-    
-    <!-- Queries for text processing -->
+
+    <!-- =====================================================
+         QUERIES FOR TEXT PROCESSING
+         ===================================================== -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>

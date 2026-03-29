@@ -66,7 +66,7 @@ class AppTheme {
         onErrorContainer: Color(0xFF410002),
         surface: Colors.white,
         onSurface: Color(0xFF1F1F1F),
-        surfaceContainerHighest: Color(0xFFE3E3E3),
+        // surfaceContainerHighest: Color(0xFFE3E3E3), // Not available in Flutter 3.19
         onSurfaceVariant: Color(0xFF5F6368),
         outline: Color(0xFFDADCE0),
         outlineVariant: Color(0xFFE8EAED),
@@ -175,14 +175,14 @@ class AppTheme {
 
       // Switch Theme
       switchTheme: SwitchThemeData(
-        thumbColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.selected)) {
+        thumbColor: MaterialStateProperty.resolveWith((states) {
+          if (states.contains(MaterialState.selected)) {
             return primaryColor;
           }
           return const Color(0xFF9AA0A6);
         }),
-        trackColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.selected)) {
+        trackColor: MaterialStateProperty.resolveWith((states) {
+          if (states.contains(MaterialState.selected)) {
             return primaryColor.withAlpha(128);
           }
           return const Color(0xFFE8EAED);
@@ -257,7 +257,7 @@ class AppTheme {
         onErrorContainer: Color(0xFFFFDAD6),
         surface: Color(0xFF1E1E1E),
         onSurface: Color(0xFFE8EAED),
-        surfaceContainerHighest: Color(0xFF2D2D2D),
+        // surfaceContainerHighest: Color(0xFF2D2D2D), // Not available in Flutter 3.19
         onSurfaceVariant: Color(0xFF9AA0A6),
         outline: Color(0xFF333333),
         outlineVariant: Color(0xFF424242),

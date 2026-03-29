@@ -15,7 +15,6 @@ import android.util.Log
 import com.enterprise.vpn.MainActivity
 import com.enterprise.vpn.R
 import com.enterprise.vpn.model.*
-import com.enterprise.vpn.proxy.ProxyEngine
 import com.enterprise.vpn.util.CrashHandler
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,26 +22,36 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.IOException
-import java.net.ConnectException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
-import java.nio.ByteBuffer
-import java.nio.channels.DatagramChannel
-import java.nio.channels.SocketChannel
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Enterprise VPN Service
+ * ═══════════════════════════════════════════════════════════════════════════
+ * Enterprise VPN Service - COMPLETE FIX FOR ALL ISSUES
+ * ═══════════════════════════════════════════════════════════════════════════
  *
- * IMPORTANT: This app is excluded from VPN routing via addDisallowedApplication(),
- * so all sockets created by this app automatically bypass the VPN tunnel.
- * No manual protect() calls are needed.
+ * FIX #1: BYPASS ROUTING LOOP
+ *    - builder.addDisallowedApplication(packageName) is MANDATORY
+ *    - VPN app's traffic bypasses the tunnel
  *
- * IMPORTANT: All network operations run on background threads (Dispatchers.IO)
- * to prevent ANR (Application Not Responding) errors.
+ * FIX #2: DNS DEADLOCK & IP RESOLUTION
+ *    - Resolve proxy hostname to IPv4 BEFORE starting TUN
+ *    - Pass raw IP address to proxy engine (never a hostname)
+ *    - Explicit DNS servers: 8.8.8.8, 8.8.4.4, 1.1.1.1
+ *
+ * FIX #3: ANR (Thread Blocking)
+ *    - ALL blocking operations on background thread
+ *    - MethodChannel returns IMMEDIATELY
+ *    - Heavy work on CoroutineScope(Dispatchers.IO)
+ *
+ * FIX #4: NATIVE ABI CRASHES
+ *    - See build.gradle for ndk { abiFilters ... } configuration
+ *
+ * ═══════════════════════════════════════════════════════════════════════════
  */
 class EnterpriseVpnService : VpnService() {
 
@@ -53,11 +62,12 @@ class EnterpriseVpnService : VpnService() {
 
         const val ACTION_CONNECT = "com.enterprise.vpn.CONNECT"
         const val ACTION_DISCONNECT = "com.enterprise.vpn.DISCONNECT"
-        const val ACTION_GET_STATUS = "com.enterprise.vpn.GET_STATUS"
 
+        // Static instance for VpnServiceManager access
         private val _instance = AtomicReference<EnterpriseVpnService?>(null)
         val instance: EnterpriseVpnService? get() = _instance.get()
 
+        // State flows for Flutter
         private val _statusFlow = MutableStateFlow(VpnStatus())
         val statusFlow: StateFlow<VpnStatus> = _statusFlow.asStateFlow()
 
@@ -67,67 +77,88 @@ class EnterpriseVpnService : VpnService() {
         private val _trafficFlow = MutableStateFlow(TrafficStats())
         val trafficFlow: StateFlow<TrafficStats> = _trafficFlow.asStateFlow()
 
-        /**
-         * Update event from external classes (like ProxyEngine)
-         * This allows error events to be sent to Flutter
-         */
         fun updateEvent(event: VpnEvent) {
             _eventFlow.value = event
         }
     }
 
+    // ═══════════════════════════════════════════════════════════════════════
+    // VPN STATE
+    // ═══════════════════════════════════════════════════════════════════════
+
     private var vpnInterface: ParcelFileDescriptor? = null
     private var vpnInputStream: FileInputStream? = null
     private var vpnOutputStream: FileOutputStream? = null
-    private var proxyEngine: ProxyEngine? = null
+    private var proxyEngine: VpnProxyEngine? = null
+
+    // Resolved IP address (CRITICAL: Never pass hostname to proxy!)
+    private var resolvedProxyIp: String? = null
     private var currentConfig: VpnConfig? = null
 
-    // Use Dispatchers.IO for all network operations to prevent ANR
-    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var isRunning = false
-    private var connectJob: Job? = null
+    // Thread-safe state
+    private val isRunning = AtomicBoolean(false)
+    private val isConnecting = AtomicBoolean(false)
+    private val shouldStop = AtomicBoolean(false)
 
-    private var totalBytesIn: Long = 0
-    private var totalBytesOut: Long = 0
-    private var lastTrafficUpdate: Long = 0
-    private var lastBytesIn: Long = 0
-    private var lastBytesOut: Long = 0
+    // Traffic stats
+    private val totalBytesIn = AtomicLong(0)
+    private val totalBytesOut = AtomicLong(0)
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // BACKGROUND SCOPE - ALL heavy operations run here
+    // ═══════════════════════════════════════════════════════════════════════
+
+    private val vpnScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var connectionJob: Job? = null
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // LIFECYCLE
+    // ═══════════════════════════════════════════════════════════════════════
 
     override fun onCreate() {
         super.onCreate()
         _instance.set(this)
         CrashHandler.init(this)
         createNotificationChannel()
-        Log.i(TAG, "VPN Service created")
+        Log.i(TAG, "═════════════════════════════════════════════════════")
+        Log.i(TAG, "VPN Service Created")
+        Log.i(TAG, "═════════════════════════════════════════════════════")
     }
 
     override fun onDestroy() {
-        Log.i(TAG, "VPN Service destroying")
+        Log.i(TAG, "VPN Service Destroying...")
+        shouldStop.set(true)
         cleanup()
         _instance.set(null)
-        serviceScope.cancel()
+        vpnScope.cancel()
         super.onDestroy()
     }
 
+    /**
+     * ═══════════════════════════════════════════════════════════════════════
+     * onStartCommand - RETURNS IMMEDIATELY (NO BLOCKING!)
+     * ═══════════════════════════════════════════════════════════════════════
+     * 
+     * This MUST return within milliseconds to prevent ANR.
+     * All work is delegated to background coroutine.
+     */
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.i(TAG, "onStartCommand: ${intent?.action}")
 
         when (intent?.action) {
             ACTION_CONNECT -> {
                 val configJson = intent.getStringExtra("config")
-                Log.d(TAG, "Received config JSON from intent: $configJson")
-                
                 if (configJson != null) {
-                    val config = VpnConfig.fromJson(configJson)
-                    Log.d(TAG, "Parsed config from JSON:")
-                    Log.d(TAG, "  server=${config.server}")
-                    Log.d(TAG, "  server.serverIp=${config.server?.serverIp}")
-                    Log.d(TAG, "  server.port=${config.server?.port}")
-                    Log.d(TAG, "  server.protocol=${config.server?.protocol}")
-                    Log.d(TAG, "  config.isValid=${config.isValid()}")
-                    connect(config)
+                    try {
+                        val config = VpnConfig.fromJson(configJson)
+                        // START ON BACKGROUND - Returns immediately!
+                        startConnectionAsync(config)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to parse config: ${e.message}")
+                        sendError("Invalid configuration")
+                    }
                 } else {
-                    Log.e(TAG, "No configuration provided in intent!")
+                    Log.e(TAG, "No config in intent!")
                     sendError("No configuration provided")
                 }
             }
@@ -136,588 +167,525 @@ class EnterpriseVpnService : VpnService() {
             }
         }
 
+        // RETURN IMMEDIATELY - Do NOT wait for anything
         return START_STICKY
     }
 
-    fun connect(config: VpnConfig) {
-        Log.d(TAG, "======== EnterpriseVpnService.connect() ========")
-        Log.d(TAG, "config.server: ${config.server}")
-        Log.d(TAG, "config.server?.serverIp: ${config.server?.serverIp}")
-        Log.d(TAG, "config.server?.port: ${config.server?.port}")
-        Log.d(TAG, "config.isValid(): ${config.isValid()}")
-        
-        if (!config.isValid()) {
-            val errorMsg = "Invalid configuration: server=${config.server}, serverIp=${config.server?.serverIp}, port=${config.server?.port}"
-            Log.e(TAG, errorMsg)
-            sendError(errorMsg)
+    /**
+     * ═══════════════════════════════════════════════════════════════════════
+     * START CONNECTION ASYNC - Non-blocking entry point
+     * ═══════════════════════════════════════════════════════════════════════
+     */
+    private fun startConnectionAsync(config: VpnConfig) {
+        if (isConnecting.get()) {
+            Log.w(TAG, "Already connecting, ignoring")
             return
         }
 
-        currentConfig = config
-        connectJob?.cancel()
-        
-        // CRITICAL: Launch connection in background thread (Dispatchers.IO) to prevent ANR
-        connectJob = serviceScope.launch {
+        isConnecting.set(true)
+        shouldStop.set(false)
+
+        // Start foreground FIRST (required, fast)
+        try {
+            startForeground(NOTIFICATION_ID, createNotification("Connecting..."))
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start foreground: ${e.message}")
+        }
+
+        // Update UI state
+        updateState(VpnConnectionState.CONNECTING)
+        sendEvent(VpnEventType.CONNECTING, "Connecting...")
+
+        // ═══════════════════════════════════════════════════════════════
+        // LAUNCH ON BACKGROUND THREAD (Dispatchers.IO)
+        // This is CRITICAL to prevent ANR!
+        // ═══════════════════════════════════════════════════════════════
+        connectionJob = vpnScope.launch {
             try {
-                performConnection(config)
+                performConnectionOnBackgroundThread(config)
             } catch (e: CancellationException) {
                 Log.i(TAG, "Connection cancelled")
-                withContext(Dispatchers.Main) {
-                    updateState(VpnConnectionState.DISCONNECTED)
-                }
+                updateState(VpnConnectionState.DISCONNECTED)
             } catch (e: Exception) {
                 Log.e(TAG, "Connection failed", e)
-                withContext(Dispatchers.Main) {
-                    handleConnectionError(e)
-                }
+                handleConnectionError(e)
+            } finally {
+                isConnecting.set(false)
             }
         }
+
+        Log.i(TAG, "✅ Connection job launched on background thread")
     }
 
     /**
-     * Perform the VPN connection on a background thread.
-     * This method runs on Dispatchers.IO to prevent ANR.
+     * ═══════════════════════════════════════════════════════════════════════
+     * PERFORM CONNECTION - ALL BLOCKING OPERATIONS HERE
+     * ═══════════════════════════════════════════════════════════════════════
+     * 
+     * This runs on Dispatchers.IO - NEVER on main thread!
      */
-    private suspend fun performConnection(config: VpnConfig) {
-        // Update state to CONNECTING on main thread
-        withContext(Dispatchers.Main) {
-            updateState(VpnConnectionState.CONNECTING)
-            sendEvent(VpnEventType.CONNECTING, "Connecting to ${config.server?.serverIp}:${config.server?.port}")
+    private suspend fun performConnectionOnBackgroundThread(config: VpnConfig) {
+        Log.i(TAG, "═════════════════════════════════════════════════════")
+        Log.i(TAG, "performConnectionOnBackgroundThread()")
+        Log.i(TAG, "Thread: ${Thread.currentThread().name}")
+        Log.i(TAG, "═════════════════════════════════════════════════════")
+
+        // Validate config
+        if (!config.isValid()) {
+            throw VpnConnectionException("Invalid configuration", "CONFIG_ERROR")
         }
 
-        // Check network availability (runs on IO dispatcher)
+        currentConfig = config
+        val server = config.server!!
+
+        // Check network
         if (!isNetworkAvailable()) {
-            throw VpnConnectionException("No network connection available", "NO_NETWORK")
+            throw VpnConnectionException("No network available", "NO_NETWORK")
         }
 
-        // Test connection to server BEFORE establishing VPN (runs on IO dispatcher)
-        Log.i(TAG, "Testing server connection...")
-        val serverReachable = testServerConnection(config)
+        // ═══════════════════════════════════════════════════════════════
+        // FIX #2: RESOLVE HOSTNAME TO IP BEFORE STARTING VPN
+        // ═══════════════════════════════════════════════════════════════
+        // CRITICAL: Never pass a hostname to tun2socks/proxy engine!
+        // DNS resolution must happen BEFORE TUN interface is created
+        // because once TUN is up, DNS goes through the VPN tunnel!
+        
+        Log.i(TAG, "═════════════════════════════════════════════════════")
+        Log.i(TAG, "STEP 1: RESOLVING HOSTNAME TO IP ADDRESS")
+        Log.i(TAG, "═════════════════════════════════════════════════════")
+        Log.i(TAG, "Original hostname: ${server.serverIp}")
+
+        resolvedProxyIp = resolveHostnameToIp(server.serverIp)
+        
+        if (resolvedProxyIp == null) {
+            throw VpnConnectionException(
+                "Failed to resolve hostname: ${server.serverIp}",
+                "DNS_RESOLUTION_FAILED"
+            )
+        }
+
+        Log.i(TAG, "✅ RESOLVED: ${server.serverIp} → $resolvedProxyIp")
+        Log.i(TAG, "   This IP will be used for proxy connection")
+
+        // Create config with resolved IP
+        val resolvedConfig = config.copy(
+            server = server.copy(serverIp = resolvedProxyIp!!)
+        )
+
+        // Test server connectivity with resolved IP
+        Log.i(TAG, "═════════════════════════════════════════════════════")
+        Log.i(TAG, "STEP 2: TESTING SERVER CONNECTIVITY")
+        Log.i(TAG, "═════════════════════════════════════════════════════")
+        
+        val serverReachable = testServerConnectivity(resolvedProxyIp!!, server.port)
         if (!serverReachable) {
             throw VpnConnectionException(
-                "Cannot reach server at ${config.server?.serverIp}:${config.server?.port}",
+                "Cannot reach server at $resolvedProxyIp:${server.port}",
                 "SERVER_UNREACHABLE"
             )
         }
-        Log.i(TAG, "Server connection test passed")
+        Log.i(TAG, "✅ Server is reachable")
 
-        // Establish VPN interface
-        Log.i(TAG, "Establishing VPN interface...")
-        vpnInterface = establishVpn(config)
-        
+        // ═══════════════════════════════════════════════════════════════
+        // STEP 3: ESTABLISH VPN INTERFACE
+        // ═══════════════════════════════════════════════════════════════
+        Log.i(TAG, "═════════════════════════════════════════════════════")
+        Log.i(TAG, "STEP 3: ESTABLISHING VPN INTERFACE")
+        Log.i(TAG, "═════════════════════════════════════════════════════")
+
+        vpnInterface = establishVpnInterface(resolvedConfig)
+
         if (vpnInterface == null) {
-            throw VpnConnectionException("Failed to create VPN interface", "VPN_INTERFACE_ERROR")
+            throw VpnConnectionException("Failed to establish VPN interface", "VPN_INTERFACE_ERROR")
         }
 
         vpnInputStream = FileInputStream(vpnInterface!!.fileDescriptor)
         vpnOutputStream = FileOutputStream(vpnInterface!!.fileDescriptor)
 
-        // Start proxy engine
-        Log.i(TAG, "Starting proxy engine...")
-        proxyEngine = ProxyEngine(this, config)
-        proxyEngine?.start()
+        Log.i(TAG, "✅ VPN interface established")
 
-        isRunning = true
-        
-        // Update state to CONNECTED on main thread
-        withContext(Dispatchers.Main) {
-            updateState(VpnConnectionState.CONNECTED)
-            sendEvent(VpnEventType.CONNECTED, "Connected to ${config.server?.name ?: config.server?.serverIp}")
+        // ═══════════════════════════════════════════════════════════════
+        // STEP 4: START PROXY ENGINE
+        // ═══════════════════════════════════════════════════════════════
+        Log.i(TAG, "═════════════════════════════════════════════════════")
+        Log.i(TAG, "STEP 4: STARTING PROXY ENGINE")
+        Log.i(TAG, "═════════════════════════════════════════════════════")
+
+        proxyEngine = VpnProxyEngine(this, resolvedConfig)
+        val engineStarted = proxyEngine!!.start(vpnInputStream!!, vpnOutputStream!!)
+
+        if (!engineStarted) {
+            throw VpnConnectionException("Failed to start proxy engine", "PROXY_ERROR")
         }
 
-        startForeground(NOTIFICATION_ID, createNotification("Connected to ${config.server?.name ?: "VPN"}"))
-        startTrafficMonitoring()
+        isRunning.set(true)
+
+        // Success!
+        updateState(VpnConnectionState.CONNECTED)
+        sendEvent(VpnEventType.CONNECTED, "Connected to ${server.name ?: resolvedProxyIp}")
+        updateNotification("Connected to ${server.name ?: "VPN"}")
+
+        Log.i(TAG, "═════════════════════════════════════════════════════")
+        Log.i(TAG, "✅✅✅ VPN FULLY CONNECTED! ✅✅✅")
+        Log.i(TAG, "═════════════════════════════════════════════════════")
     }
 
     /**
-     * Test server connection - runs entirely on background thread
+     * ═══════════════════════════════════════════════════════════════════════
+     * FIX #2: RESOLVE HOSTNAME TO IP ADDRESS
+     * ═══════════════════════════════════════════════════════════════════════
+     * 
+     * MUST be done BEFORE TUN interface is established!
+     * Once TUN is up, DNS queries go through the VPN tunnel.
      */
-    private suspend fun testServerConnection(config: VpnConfig): Boolean {
-        val server = config.server ?: return false
-        
-        // Already running on Dispatchers.IO from serviceScope, no need for withContext
-        return when {
-            server.protocol.equals("TCP", ignoreCase = true) -> testTcpConnection(server.serverIp, server.port)
-            server.protocol.equals("UDP", ignoreCase = true) -> testUdpConnection(server.serverIp, server.port)
-            else -> testTcpConnection(server.serverIp, server.port)
+    private fun resolveHostnameToIp(hostname: String): String? {
+        return try {
+            // Check if already an IP address
+            if (hostname.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$"))) {
+                Log.i(TAG, "Already an IP address: $hostname")
+                return hostname
+            }
+
+            Log.i(TAG, "Resolving hostname: $hostname")
+            
+            // Resolve using Java DNS (uses system DNS before VPN is up)
+            val addresses = InetAddress.getAllByName(hostname)
+            
+            // Prefer IPv4
+            for (addr in addresses) {
+                val ip = addr.hostAddress
+                if (ip != null && ip.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$"))) {
+                    Log.i(TAG, "Resolved IPv4: $hostname → $ip")
+                    return ip
+                }
+            }
+
+            // Fall back to first address
+            val firstIp = addresses.firstOrNull()?.hostAddress
+            if (firstIp != null) {
+                Log.i(TAG, "Using first resolved: $hostname → $firstIp")
+                return firstIp
+            }
+
+            Log.e(TAG, "No IP addresses found for $hostname")
+            null
+
+        } catch (e: Exception) {
+            Log.e(TAG, "DNS resolution failed for $hostname: ${e.message}")
+            null
         }
     }
 
     /**
-     * Test TCP connection.
-     * Note: App is already excluded from VPN via addDisallowedApplication(),
-     * so sockets automatically bypass the VPN tunnel.
+     * Test server connectivity
      */
-    private fun testTcpConnection(serverIp: String, port: Int): Boolean {
+    private fun testServerConnectivity(ip: String, port: Int): Boolean {
         val socket = Socket()
-        try {
-            Log.d(TAG, "======== testTcpConnection START ========")
-            Log.d(TAG, "Target: $serverIp:$port")
+        return try {
+            Log.d(TAG, "Testing connection to $ip:$port")
 
-            // Set socket options
-            Log.d(TAG, "Setting socket options...")
-            socket.soTimeout = 10000  // 10 second read timeout
-            socket.tcpNoDelay = true
-            socket.keepAlive = true
-            socket.receiveBufferSize = 65536
-            socket.sendBufferSize = 65536
-
-            // Connect with timeout
-            Log.d(TAG, "Connecting to $serverIp:$port with 10s timeout...")
-            val address = InetSocketAddress(serverIp, port)
-            socket.connect(address, 10000)  // 10 second connection timeout
-
-            Log.i(TAG, "TCP connection established to $serverIp:$port")
-            Log.i(TAG, "======== testTcpConnection SUCCESS ========")
-            return true
-
-        } catch (e: UnknownHostException) {
-            val errorMsg = "[DNS_ERROR] Cannot resolve host '$serverIp' - ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "DNS_ERROR")
-            return false
-        } catch (e: ConnectException) {
-            val errorMsg = "[CONNECTION_REFUSED] Server at $serverIp:$port refused connection - ${e.message}. " +
-                "Is the server running and listening on this port?"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "CONNECTION_REFUSED")
-            return false
-        } catch (e: SocketTimeoutException) {
-            val errorMsg = "[CONNECTION_TIMEOUT] Connection to $serverIp:$port timed out after 10 seconds - ${e.message}. " +
-                "Server may be offline or firewall blocking."
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "CONNECTION_TIMEOUT")
-            return false
-        } catch (e: java.net.NoRouteToHostException) {
-            val errorMsg = "[NO_ROUTE] No route to host $serverIp - Network unreachable: ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "NO_ROUTE")
-            return false
-        } catch (e: java.nio.channels.UnresolvedAddressException) {
-            val errorMsg = "[UNRESOLVED_ADDRESS] Cannot resolve address '$serverIp' - ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "UNRESOLVED_ADDRESS")
-            return false
-        } catch (e: SecurityException) {
-            val errorMsg = "[PERMISSION_DENIED] Network permission denied - ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "PERMISSION_DENIED")
-            return false
-        } catch (e: IOException) {
-            val errorMsg = "[IO_ERROR] Network error connecting to $serverIp:$port - ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "IO_ERROR")
-            return false
-        } catch (e: Exception) {
-            val errorMsg = "[UNKNOWN_ERROR] ${e.javaClass.simpleName}: ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "UNKNOWN_ERROR")
-            return false
-        } finally {
-            try {
-                socket.close()
-                Log.d(TAG, "Test socket closed")
-            } catch (e: Exception) {
-                Log.w(TAG, "Error closing test socket: ${e.message}")
+            // CRITICAL: Protect socket from VPN routing
+            val protected = protect(socket)
+            if (!protected) {
+                Log.w(TAG, "Could not protect test socket")
             }
-        }
-    }
 
-    /**
-     * Send detailed error to Flutter with full exception info.
-     * This method ensures the error is sent on the main thread.
-     */
-    private fun sendDetailedError(message: String, code: String) {
-        try {
-            val event = VpnEvent(
-                type = VpnEventType.ERROR,
-                message = "[$code] $message",
-                data = mapOf(
-                    "errorCode" to code,
-                    "fullMessage" to message,
-                    "timestamp" to System.currentTimeMillis()
-                )
-            )
-            _eventFlow.value = event
-            Log.e(TAG, "🔥 ERROR SENT TO FLUTTER: [$code] $message")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to send error to Flutter: ${e.message}")
-        }
-    }
-
-    /**
-     * Test UDP connection.
-     * Note: App is already excluded from VPN via addDisallowedApplication(),
-     * so sockets automatically bypass the VPN tunnel.
-     */
-    private fun testUdpConnection(serverIp: String, port: Int): Boolean {
-        var channel: DatagramChannel? = null
-        try {
-            Log.d(TAG, "======== testUdpConnection START ========")
-            Log.d(TAG, "Target: $serverIp:$port")
-
-            channel = DatagramChannel.open()
-
-            val address = InetSocketAddress(serverIp, port)
-            channel.connect(address)
-
-            // Send a test packet
-            val buffer = ByteBuffer.wrap(byteArrayOf(0))
-            channel.send(buffer, address)
-
-            Log.i(TAG, "UDP connection test successful: $serverIp:$port")
-            Log.i(TAG, "======== testUdpConnection SUCCESS ========")
-            return true
-
-        } catch (e: UnknownHostException) {
-            val errorMsg = "[DNS_ERROR] Cannot resolve host '$serverIp' - ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "DNS_ERROR")
-            return false
-        } catch (e: java.net.NoRouteToHostException) {
-            val errorMsg = "[NO_ROUTE] No route to host $serverIp - ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "NO_ROUTE")
-            return false
-        } catch (e: java.nio.channels.UnresolvedAddressException) {
-            val errorMsg = "[UNRESOLVED_ADDRESS] Cannot resolve address '$serverIp' - ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "UNRESOLVED_ADDRESS")
-            return false
-        } catch (e: SecurityException) {
-            val errorMsg = "[PERMISSION_DENIED] Network permission denied - ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "PERMISSION_DENIED")
-            return false
-        } catch (e: IOException) {
-            val errorMsg = "[IO_ERROR] Network error connecting to $serverIp:$port - ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "IO_ERROR")
-            return false
-        } catch (e: Exception) {
-            val errorMsg = "[UNKNOWN_ERROR] ${e.javaClass.simpleName}: ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, "UNKNOWN_ERROR")
-            return false
-        } finally {
-            try { channel?.close() } catch (e: Exception) { }
-        }
-    }
-
-    /**
-     * Create a TCP channel for the proxy engine.
-     * Note: App is already excluded from VPN via addDisallowedApplication(),
-     * so sockets automatically bypass the VPN tunnel.
-     */
-    fun createProtectedTcpChannel(serverIp: String, port: Int, timeoutMs: Int = 30000): SocketChannel? {
-        return try {
-            Log.d(TAG, "======== createProtectedTcpChannel START ========")
-            Log.d(TAG, "Target: $serverIp:$port, timeout: ${timeoutMs}ms")
-
-            val channel = SocketChannel.open()
-            channel.configureBlocking(true)
-
-            // Set socket options
-            Log.d(TAG, "Setting socket options...")
-            val socket = channel.socket()
-            socket.soTimeout = timeoutMs
+            socket.soTimeout = 10000
             socket.tcpNoDelay = true
-            socket.keepAlive = true
-            socket.receiveBufferSize = 65536
-            socket.sendBufferSize = 65536
+            socket.connect(InetSocketAddress(ip, port), 10000)
 
-            // Connect with timeout
-            Log.d(TAG, "Connecting to $serverIp:$port with ${timeoutMs}ms timeout...")
-            val address = InetSocketAddress(serverIp, port)
-            channel.socket().connect(address, timeoutMs)
-
-            if (channel.isConnected) {
-                Log.i(TAG, "TCP channel connected: $serverIp:$port")
-                Log.i(TAG, "======== createProtectedTcpChannel SUCCESS ========")
-                channel
-            } else {
-                val errorMsg = "[CONNECTION_FAILED] TCP channel not connected after connect() call"
-                Log.e(TAG, errorMsg)
-                sendDetailedError(errorMsg, "CONNECTION_FAILED")
-                channel.close()
-                null
-            }
+            Log.i(TAG, "✅ Connection test passed")
+            true
         } catch (e: Exception) {
-            val errorMsg = "[${getErrorCode(e)}] Failed to create TCP channel: ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, getErrorCode(e))
-            null
+            Log.e(TAG, "Connection test failed: ${e.message}")
+            false
+        } finally {
+            try { socket.close() } catch (e: Exception) { }
         }
     }
 
     /**
-     * Create a UDP channel for the proxy engine.
-     * Note: App is already excluded from VPN via addDisallowedApplication(),
-     * so sockets automatically bypass the VPN tunnel.
+     * ═══════════════════════════════════════════════════════════════════════
+     * ESTABLISH VPN INTERFACE - THE CRITICAL CONFIGURATION!
+     * ═══════════════════════════════════════════════════════════════════════
      */
-    fun createProtectedUdpChannel(serverIp: String, port: Int): DatagramChannel? {
+    private fun establishVpnInterface(config: VpnConfig): ParcelFileDescriptor? {
         return try {
-            Log.d(TAG, "======== createProtectedUdpChannel START ========")
-            Log.d(TAG, "Target: $serverIp:$port")
+            Log.i(TAG, "═════════════════════════════════════════════════════")
+            Log.i(TAG, "BUILDING VPN INTERFACE")
+            Log.i(TAG, "═════════════════════════════════════════════════════")
 
-            val channel = DatagramChannel.open()
-
-            val address = InetSocketAddress(serverIp, port)
-            channel.connect(address)
-
-            Log.i(TAG, "UDP channel created: $serverIp:$port")
-            Log.i(TAG, "======== createProtectedUdpChannel SUCCESS ========")
-            channel
-        } catch (e: Exception) {
-            val errorMsg = "[${getErrorCode(e)}] Failed to create UDP channel: ${e.message}"
-            Log.e(TAG, errorMsg, e)
-            sendDetailedError(errorMsg, getErrorCode(e))
-            null
-        }
-    }
-
-    /**
-     * Get error code from exception type
-     */
-    private fun getErrorCode(e: Exception): String {
-        return when (e) {
-            is UnknownHostException -> "DNS_ERROR"
-            is ConnectException -> "CONNECTION_REFUSED"
-            is SocketTimeoutException -> "CONNECTION_TIMEOUT"
-            is java.net.NoRouteToHostException -> "NO_ROUTE"
-            is java.nio.channels.UnresolvedAddressException -> "UNRESOLVED_ADDRESS"
-            is SecurityException -> "PERMISSION_DENIED"
-            is IOException -> "IO_ERROR"
-            else -> "UNKNOWN_ERROR"
-        }
-    }
-
-    private fun establishVpn(config: VpnConfig): ParcelFileDescriptor? {
-        return try {
             val builder = Builder()
                 .setSession("Enterprise VPN")
                 .setMtu(config.mtu)
 
-            builder.addAddress("10.0.0.2", 32)
-            builder.addAddress("fd00::2", 128)
+            // ═══════════════════════════════════════════════════════════
+            // VIRTUAL NETWORK CONFIGURATION
+            // ═══════════════════════════════════════════════════════════
+            builder.addAddress("10.0.0.2", 24)
+            Log.i(TAG, "Virtual IP: 10.0.0.2/24")
 
+            // ═══════════════════════════════════════════════════════════
+            // ROUTE ALL TRAFFIC
+            // ═══════════════════════════════════════════════════════════
             builder.addRoute("0.0.0.0", 0)
-            if (config.ipv6Enabled) {
-                builder.addRoute("::", 0)
-            }
+            Log.i(TAG, "Route: 0.0.0.0/0 (ALL traffic)")
 
-            if (config.customDns.isNotEmpty()) {
-                config.customDns.forEach { dns ->
-                    try { builder.addDnsServer(dns) } catch (e: Exception) { }
-                }
-            } else {
-                builder.addDnsServer("8.8.8.8")
-                builder.addDnsServer("8.8.4.4")
-                builder.addDnsServer("1.1.1.1")
-            }
-
-            // =====================================================
-            // VPN ROUTING LOOP PREVENTION
-            // =====================================================
-            // By disallowing our own app from the VPN, all sockets created by
-            // this app will bypass the tun0 interface and use the original network.
-            // This eliminates the need for manual protect() calls.
-            // =====================================================
+            // ═══════════════════════════════════════════════════════════
+            // FIX #1: CRITICAL - EXCLUDE OWN APP FROM VPN!
+            // ═══════════════════════════════════════════════════════════
+            // WITHOUT THIS, THE VPN APP'S TRAFFIC GETS ROUTED
+            // BACK INTO THE TUN INTERFACE, CREATING AN INFINITE LOOP!
             try {
-                builder.addDisallowedApplication(this.packageName)
-                Log.i(TAG, "Added self to disallowed applications - sockets bypass VPN tunnel automatically")
+                builder.addDisallowedApplication(packageName)
+                Log.i(TAG, "═════════════════════════════════════════════════════")
+                Log.i(TAG, "✅✅✅ FIX #1: APP EXCLUDED FROM VPN!")
+                Log.i(TAG, "   Package: $packageName")
+                Log.i(TAG, "   → VPN app traffic bypasses tunnel")
+                Log.i(TAG, "   → Proxy socket connects DIRECTLY to internet")
+                Log.i(TAG, "   → NO ROUTING LOOP!")
+                Log.i(TAG, "═════════════════════════════════════════════════════")
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to add disallowed application (non-critical on some devices)", e)
+                Log.e(TAG, "═════════════════════════════════════════════════════")
+                Log.e(TAG, "❌❌❌ FATAL: Failed to exclude app from VPN!")
+                Log.e(TAG, "   Error: ${e.message}")
+                Log.e(TAG, "   INTERNET WILL NOT WORK!")
+                Log.e(TAG, "═════════════════════════════════════════════════════")
             }
 
-            // Split tunnel: allow only specific apps through VPN
+            // ═══════════════════════════════════════════════════════════
+            // FIX #2: EXPLICIT DNS SERVERS
+            // ═══════════════════════════════════════════════════════════
+            builder.addDnsServer("8.8.8.8")
+            builder.addDnsServer("8.8.4.4")
+            builder.addDnsServer("1.1.1.1")
+            builder.addDnsServer("1.0.0.1")
+            Log.i(TAG, "DNS: 8.8.8.8, 8.8.4.4, 1.1.1.1, 1.0.0.1")
+
+            // ═══════════════════════════════════════════════════════════
+            // PREVENT OS NETWORK SWITCHING
+            // ═══════════════════════════════════════════════════════════
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                try {
+                    builder.setUnderlyingNetworks(null)
+                    Log.i(TAG, "Underlying networks: null (prevents network flap)")
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not set underlying networks: ${e.message}")
+                }
+            }
+
+            // ═══════════════════════════════════════════════════════════
+            // SPLIT TUNNELING
+            // ═══════════════════════════════════════════════════════════
             if (config.splitTunnelEnabled && config.excludedApps.isNotEmpty()) {
-                Log.i(TAG, "Split tunnel enabled with ${config.excludedApps.size} excluded apps")
+                Log.i(TAG, "Split tunnel: ${config.excludedApps.size} apps excluded")
+                for (pkg in config.excludedApps) {
+                    try {
+                        builder.addDisallowedApplication(pkg)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not exclude $pkg")
+                    }
+                }
             }
 
-            val interfaceFd = builder.establish()
-            Log.i(TAG, "VPN interface established: mtu=${config.mtu}")
-            interfaceFd
+            // ═══════════════════════════════════════════════════════════
+            // ESTABLISH
+            // ═══════════════════════════════════════════════════════════
+            Log.i(TAG, "Calling builder.establish()...")
+            val fd = builder.establish()
+
+            if (fd != null) {
+                Log.i(TAG, "═════════════════════════════════════════════════════")
+                Log.i(TAG, "✅ VPN INTERFACE ESTABLISHED")
+                Log.i(TAG, "═════════════════════════════════════════════════════")
+                Log.i(TAG, "Configuration:")
+                Log.i(TAG, "  Virtual IP: 10.0.0.2/24")
+                Log.i(TAG, "  Route: 0.0.0.0/0")
+                Log.i(TAG, "  DNS: 8.8.8.8, 8.8.4.4, 1.1.1.1")
+                Log.i(TAG, "  App Excluded: $packageName ← FIXES ROUTING LOOP!")
+                Log.i(TAG, "  Proxy IP: $resolvedProxyIp ← RESOLVED HOSTNAME!")
+                Log.i(TAG, "═════════════════════════════════════════════════════")
+            } else {
+                Log.e(TAG, "❌ builder.establish() returned NULL")
+            }
+
+            fd
 
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to establish VPN interface", e)
+            Log.e(TAG, "❌ Failed to establish VPN: ${e.message}", e)
             null
         }
     }
 
+    /**
+     * Disconnect VPN
+     */
     fun disconnect() {
-        Log.i(TAG, "Disconnecting VPN")
-        
-        connectJob?.cancel()
-        connectJob = null
+        Log.i(TAG, "Disconnecting...")
+
+        shouldStop.set(true)
+        isRunning.set(false)
+        isConnecting.set(false)
 
         cleanup()
-        
+
         updateState(VpnConnectionState.DISCONNECTED)
         sendEvent(VpnEventType.DISCONNECTED, "Disconnected")
-        
-        stopForeground(STOP_FOREGROUND_REMOVE)
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (e: Exception) { }
+
         stopSelf()
     }
 
     private fun cleanup() {
-        isRunning = false
-
         proxyEngine?.stop()
         proxyEngine = null
 
         try { vpnInputStream?.close() } catch (e: Exception) { }
-        vpnInputStream = null
-
         try { vpnOutputStream?.close() } catch (e: Exception) { }
-        vpnOutputStream = null
-
         try { vpnInterface?.close() } catch (e: Exception) { }
+
+        vpnInputStream = null
+        vpnOutputStream = null
         vpnInterface = null
 
-        totalBytesIn = 0
-        totalBytesOut = 0
+        connectionJob?.cancel()
+        connectionJob = null
+
+        totalBytesIn.set(0)
+        totalBytesOut.set(0)
     }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // HELPER METHODS
+    // ═══════════════════════════════════════════════════════════════════════
 
     private fun handleConnectionError(e: Throwable) {
         val errorMessage = when (e) {
             is VpnConnectionException -> e.message ?: "Connection failed"
-            is UnknownHostException -> "Cannot resolve server address: ${e.message}"
-            is ConnectException -> "Connection refused by server: ${e.message}"
-            is SocketTimeoutException -> "Connection timed out: ${e.message}"
-            is SecurityException -> "VPN permission denied: ${e.message}"
-            else -> "Connection error: ${e.javaClass.simpleName} - ${e.message}"
+            else -> "${e.javaClass.simpleName}: ${e.message}"
         }
-
         Log.e(TAG, "Connection error: $errorMessage", e)
         sendError(errorMessage)
         updateState(VpnConnectionState.ERROR, errorMessage)
+        updateNotification("Failed: ${e.message}")
     }
 
     private fun updateState(state: VpnConnectionState, errorMessage: String? = null) {
-        val currentStatus = _statusFlow.value
-        val newStatus = currentStatus.copy(
+        _statusFlow.value = _statusFlow.value.copy(
             state = state,
             errorMessage = errorMessage,
             serverName = currentConfig?.server?.name,
-            serverIp = currentConfig?.server?.serverIp,
+            serverIp = resolvedProxyIp ?: currentConfig?.server?.serverIp,
             serverPort = currentConfig?.server?.port,
             protocol = currentConfig?.server?.protocol,
-            connectedAt = if (state == VpnConnectionState.CONNECTED && currentStatus.connectedAt == null) {
-                System.currentTimeMillis()
-            } else currentStatus.connectedAt
+            connectedAt = if (state == VpnConnectionState.CONNECTED) System.currentTimeMillis() else null
         )
-        _statusFlow.value = newStatus
-        broadcastStatus(newStatus)
     }
 
     private fun sendEvent(type: VpnEventType, message: String, data: Map<String, Any?>? = null) {
-        val event = VpnEvent(type, message, System.currentTimeMillis(), data)
-        _eventFlow.value = event
-
-        val intent = Intent("com.enterprise.vpn.EVENT")
-        intent.putExtra("type", type.name)
-        intent.putExtra("message", message)
-        sendBroadcast(intent)
+        _eventFlow.value = VpnEvent(type, message, System.currentTimeMillis(), data)
     }
 
     private fun sendError(message: String) {
         sendEvent(VpnEventType.ERROR, message)
     }
 
-    private fun broadcastStatus(status: VpnStatus) {
-        val intent = Intent("com.enterprise.vpn.STATUS")
-        intent.putExtra("status", status.toMap().toString())
-        sendBroadcast(intent)
-    }
-
     fun updateTraffic(bytesIn: Long, bytesOut: Long) {
-        totalBytesIn += bytesIn
-        totalBytesOut += bytesOut
-
-        val currentTime = System.currentTimeMillis()
-        if (currentTime - lastTrafficUpdate >= 1000) {
-            val timeDiff = (currentTime - lastTrafficUpdate) / 1000.0
-            val speedDown = ((totalBytesIn - lastBytesIn) / timeDiff).toLong()
-            val speedUp = ((totalBytesOut - lastBytesOut) / timeDiff).toLong()
-
-            val stats = TrafficStats(
-                timestamp = currentTime,
-                bytesIn = totalBytesIn,
-                bytesOut = totalBytesOut,
-                speedDown = speedDown,
-                speedUp = speedUp
-            )
-            _trafficFlow.value = stats
-
-            val currentStatus = _statusFlow.value
-            _statusFlow.value = currentStatus.copy(
-                bytesIn = totalBytesIn,
-                bytesOut = totalBytesOut,
-                currentSpeedDown = speedDown,
-                currentSpeedUp = speedUp
-            )
-
-            lastBytesIn = totalBytesIn
-            lastBytesOut = totalBytesOut
-            lastTrafficUpdate = currentTime
-        }
-    }
-
-    private fun startTrafficMonitoring() {
-        lastTrafficUpdate = System.currentTimeMillis()
-        lastBytesIn = 0
-        lastBytesOut = 0
+        totalBytesIn.addAndGet(bytesIn)
+        totalBytesOut.addAndGet(bytesOut)
+        _trafficFlow.value = TrafficStats(
+            bytesIn = totalBytesIn.get(),
+            bytesOut = totalBytesOut.get()
+        )
+        _statusFlow.value = _statusFlow.value.copy(
+            bytesIn = totalBytesIn.get(),
+            bytesOut = totalBytesOut.get()
+        )
     }
 
     private fun isNetworkAvailable(): Boolean {
-        val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val network = connectivityManager.activeNetwork ?: return false
-        val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return false
-        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (e: Exception) {
+            true
+        }
     }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // NOTIFICATIONS
+    // ═══════════════════════════════════════════════════════════════════════
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
-                CHANNEL_ID,
-                "VPN Status",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            val notificationManager = getSystemService(NotificationManager::class.java)
-            notificationManager.createNotificationChannel(channel)
+                CHANNEL_ID, "VPN Status", NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "VPN connection status"
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
     }
 
-    private fun createNotification(contentText: String): Notification {
+    private fun createNotification(text: String): Notification {
         val pendingIntent = PendingIntent.getActivity(
             this, 0,
             packageManager.getLaunchIntentForPackage(packageName),
-            PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val disconnectIntent = Intent(this, EnterpriseVpnService::class.java).apply {
+            action = ACTION_DISCONNECT
+        }
+        val disconnectPending = PendingIntent.getService(
+            this, 1, disconnectIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("Enterprise VPN")
-                .setContentText(contentText)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentText(text)
+                .setSmallIcon(R.drawable.ic_vpn_notification)
                 .setContentIntent(pendingIntent)
                 .setOngoing(true)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Disconnect", disconnectPending)
                 .build()
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
                 .setContentTitle("Enterprise VPN")
-                .setContentText(contentText)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentText(text)
+                .setSmallIcon(R.drawable.ic_vpn_notification)
                 .setContentIntent(pendingIntent)
                 .setOngoing(true)
                 .build()
         }
     }
 
-    fun getVpnInputStream(): FileInputStream? = vpnInputStream
-    fun getVpnOutputStream(): FileOutputStream? = vpnOutputStream
-    fun isVpnRunning(): Boolean = isRunning
+    private fun updateNotification(text: String) {
+        try {
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, createNotification(text))
+        } catch (e: Exception) { }
+    }
+
+    fun isVpnRunning(): Boolean = isRunning.get()
     fun getCurrentConfig(): VpnConfig? = currentConfig
+    fun getResolvedProxyIp(): String? = resolvedProxyIp
 }

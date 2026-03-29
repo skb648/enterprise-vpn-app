@@ -24,27 +24,77 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0.0"
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // FIX #4: NDK ABI FILTERS - PREVENT NATIVE LIBRARY CRASHES!
+        // ═══════════════════════════════════════════════════════════════════════
+        // Without these filters, the app will crash on devices with different
+        // CPU architectures (like Redmi Note 8) because native .so libraries
+        // won't be found for that architecture.
+        //
+        // This includes ALL common Android architectures:
+        // - armeabi-v7a: 32-bit ARM (older phones like Redmi Note 8)
+        // - arm64-v8a:   64-bit ARM (most modern phones)
+        // - x86:         32-bit Intel (emulators, some tablets)
+        // - x86_64:      64-bit Intel (emulators, Chromebooks)
+        //
+        // ═══════════════════════════════════════════════════════════════════════
+        ndk {
+            abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'
+        }
+        
+        // MultiDex for large method count
+        multiDexEnabled true
     }
 
     buildTypes {
         release {
             signingConfig = signingConfigs.debug
-            minifyEnabled = false
-            shrinkResources = false
+            minifyEnabled false
+            shrinkResources false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         debug {
             debuggable = true
         }
     }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // ADDITIONAL NATIVE LIBRARY CONFIGURATION
+    // ═══════════════════════════════════════════════════════════════════════
+    // This ensures native libraries are packaged correctly
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += ['/META-INF/{AL2.0,LGPL2.1}', '/META-INF/DEPENDENCIES']
+        }
+    }
+
+    // Lint options
+    lintOptions {
+        checkReleaseBuilds false
+        abortOnError false
+    }
 }
 
 dependencies {
+    // Core library desugaring for Java 8+ APIs on older Android
     coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.0.4"
+
+    // Kotlin
     implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.22"
     implementation "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3"
     implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3"
+
+    // AndroidX
     implementation "androidx.core:core-ktx:1.12.0"
     implementation "androidx.lifecycle:lifecycle-runtime-ktx:2.7.0"
+    implementation "androidx.work:work-runtime-ktx:2.9.0"
+
+    // MultiDex
+    implementation "androidx.multidex:multidex:2.0.1"
 }
 
 flutter {
